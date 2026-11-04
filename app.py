@@ -1,6 +1,18 @@
+"""
+Kamu Alımları Fiyat Analiz Aracı (düzeltilmiş sürüm)
+
+Doğrulama için test değerleri (20.03.2024 -> Kasım 2026 başı):
+  Yİ-ÜFE  Mart 2024 = 3252.79      Ekim 2026 = 5998.51
+  TÜFE    (2025=100) Mart 2024 = 67.210681   Ekim 2026 = 140.77
+  USD satış 20.03.2024 = 32.3876   EUR satış 20.03.2024 = 35.1452
+Bu değerler çıkmıyorsa seri kodlarını veya EVDS tarih etiketlemesini kontrol edin.
+"""
+
 import os
 import ssl
-from datetime import date, timedelta
+import statistics
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -8,6 +20,14 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
+
+TR_TZ = ZoneInfo("Europe/Istanbul")
+
+
+def today_tr():
+    """Sunucu saat diliminden bağımsız olarak İstanbul saatine göre bugün."""
+    return datetime.now(TR_TZ).date()
+
 
 # -------------------------------------------------
 # SAYFA AYARLARI
@@ -21,27 +41,31 @@ st.set_page_config(
 # -------------------------------------------------
 # EVDS (TCMB) AYARLARI
 # -------------------------------------------------
-# API anahtarı koda YAZILMAZ. Şu sırayla aranır:
-#   1) .streamlit/secrets.toml  ->  EVDS_API_KEY = "..."
-#   2) Ortam değişkeni EVDS_API_KEY
-#   3) Yan menüdeki giriş kutusu
+# API anahtarı ve seri kodları koda yazılmak zorunda değildir. Sırayla aranır:
+#   1) .streamlit/secrets.toml
+#   2) Ortam değişkeni
+#   3) Ekrandaki giriş kutuları
 EVDS_BASE = "https://evds3.tcmb.gov.tr/igmevdsms-dis/"
 
-# Seri kodlarını EVDS'deki "Veri Kategorileri" bölümünden doğrulayın.
-# TÜİK endeks bazı değişirse (ör. 2025=100) yeni seri kodu gerekebilir.
-SERIES_TUFE = "TP.FG.J0"  # TÜFE Genel (Aylık)
-SERIES_YIUFE = "TP.TUFE1YI.T1"  # Yİ-ÜFE Genel (Aylık)
-SERIES_USD = "TP.DK.USD.A.YTL"  # USD Döviz Alış (TCMB, günlük)
-SERIES_EUR = "TP.DK.EUR.A.YTL"  # EUR Döviz Alış (TCMB, günlük)
+# ÖNEMLİ: TÜFE için TP.FG.J0 eski 2003=100 serisidir ve TÜİK bu seriyi
+# 1 Ocak 2026'da bıraktı. Güncel (2025=100) seri kodunu EVDS "Veri Kategorileri"
+# bölümünden alıp EVDS_SERIES_TUFE olarak girin. Eski seri seçili kalırsa
+# araç eski veriyle hesap yapmak yerine durur.
+DEFAULT_SERIES = {
+    "TUFE": "TP.FG.J0",
+    "YIUFE": "TP.TUFE1YI.T1",
+    "USD": "TP.DK.USD.S.YTL",  # TCMB döviz SATIŞ
+    "EUR": "TP.DK.EUR.S.YTL",  # TCMB döviz SATIŞ
+}
 
 
-def get_api_key():
+def get_setting(name, default=""):
     try:
-        if "EVDS_API_KEY" in st.secrets:
-            return st.secrets["EVDS_API_KEY"]
+        if name in st.secrets:
+            return str(st.secrets[name])
     except Exception:
         pass
-    return os.environ.get("EVDS_API_KEY", "")
+    return os.environ.get(name, default)
 
 
 class LegacySSLAdapter(HTTPAdapter):
@@ -59,7 +83,7 @@ class LegacySSLAdapter(HTTPAdapter):
 
 
 def evds_request(api_key, series, start, end, frequency=None):
-    """EVDS v3'ten seriyi çeker, DataFrame döndürür. Hata olursa açıklayıcı istisna fırlatır."""
+    """EVDS v3'ten seriyi çeker, DataFrame döndürür."""
     url = (
         f"{EVDS_BASE}series={series}"
         f"&startDate={start.strftime('%d-%m-%Y')}"
@@ -79,53 +103,16 @@ def evds_request(api_key, series, start, end, frequency=None):
     if res.status_code != 200 or "json" not in ctype.lower():
         snippet = res.text[:150].replace("\n", " ")
         raise RuntimeError(
-            f"EVDS beklenmeyen yanıt verdi (HTTP {res.status_code}, {ctype or 'içerik türü yok'}): {snippet}"
+            f"EVDS beklenmeyen yanıt verdi (HTTP {res.status_code}, "
+            f"{ctype or 'içerik türü yok'}): {snippet}"
         )
     data = res.json()
     items = data.get("items", []) if isinstance(data, dict) else data
     return pd.DataFrame(items)
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def fetch_monthly_index(api_key, series):
-    """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü."""
-    df = evds_request(api_key, series, date(2020, 1, 1), date.today(), frequency=5)
+def _monthly_dict(df, series):
     col = series.replace(".", "_")
-    out = {}
-    for _, row in df.iterrows():
-        val = row.get(col)
-        if val is None or val == "" or pd.isna(val):
-            continue
-        y, m = str(row["Tarih"]).split("-")[:2]
-        out[f"{int(y)}-{int(m):02d}"] = float(val)
-    return out
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_fx(api_key, target_date):
-    """Verilen tarihte veya ondan önceki son iş gününde USD ve EUR kuru.
-    Hafta sonu / tatil için 10 gün geriye bakılır."""
-    start = target_date - timedelta(days=10)
-    result = {}
-    for name, series in (("USD", SERIES_USD), ("EUR", SERIES_EUR)):
-        df = evds_request(api_key, series, start, target_date)
-        col = series.replace(".", "_")
-        if df.empty or col not in df:
-            return None
-        df = df[df[col].notna() & (df[col] != "")]
-        if df.empty:
-            return None
-        last = df.iloc[-1]
-        result[name] = float(last[col])
-        result[name + "_date"] = last["Tarih"]
-    return result
-
-
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def fetch_usd_monthly(api_key, start, end):
-    """{'2026-03': aylık ortalama USD/TRY, ...} (zaman çizgisi grafiği için)."""
-    df = evds_request(api_key, SERIES_USD, start, end, frequency=5)
-    col = SERIES_USD.replace(".", "_")
     out = {}
     if df.empty or col not in df:
         return out
@@ -138,8 +125,56 @@ def fetch_usd_monthly(api_key, start, end):
     return out
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fetch_monthly_index(api_key, series):
+    """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü."""
+    df = evds_request(api_key, series, date(2003, 1, 1), today_tr(), frequency=5)
+    return _monthly_dict(df, series)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fetch_fx_monthly(api_key, series, start, end):
+    """Aylık ortalama kur (yalnızca zaman çizgisi grafiği için)."""
+    df = evds_request(api_key, series, start, end, frequency=5)
+    return _monthly_dict(df, series)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_fx(api_key, target_date, usd_series, eur_series):
+    """Hedef tarihte veya ondan önceki son iş gününde USD ve EUR kuru.
+    Hafta sonu / tatil için 10 gün geriye bakılır. Dönen sözlükte 'USD', 'EUR'
+    ve kullanılan kur tarihleri ('USD_date', 'EUR_date') ile hata mesajları
+    ('errors') bulunur."""
+    start = target_date - timedelta(days=10)
+    result = {"errors": []}
+    for name, series in (("USD", usd_series), ("EUR", eur_series)):
+        try:
+            df = evds_request(api_key, series, start, target_date)
+            col = series.replace(".", "_")
+            if df.empty or col not in df:
+                result["errors"].append(f"{name}: veri dönmedi")
+                continue
+            df = df[df[col].notna() & (df[col] != "")]
+            if df.empty:
+                result["errors"].append(f"{name}: veri dönmedi")
+                continue
+            last = df.iloc[-1]
+            result[name] = float(last[col])
+            result[name + "_date"] = str(last["Tarih"])
+        except Exception as e:  # noqa: BLE001
+            result["errors"].append(f"{name}: {e}")
+    return result
+
+
+def parse_evds_date(s):
+    try:
+        return datetime.strptime(s, "%d-%m-%Y").date()
+    except (ValueError, TypeError):
+        return None
+
+
 def lookup_index(index_map, d):
-    """(kullanılan_ay, değer, tam_eşleşme_mi). Ay yayımlanmadıysa son yayımlanan ay."""
+    """(kullanılan_ay, değer, tam_eşleşme_mi)."""
     ym = d.strftime("%Y-%m")
     if ym in index_map:
         return ym, index_map[ym], True
@@ -149,37 +184,125 @@ def lookup_index(index_map, d):
     return None, None, False
 
 
+def resolve_index(index_map, d, manual, label):
+    """(değer, kullanılan_ay). Seri güncel değilse eski veriyle devam ETMEZ.
+    - Geçmiş tarih için ilgili ayın endeksi şarttır.
+    - İçinde bulunulan ay için, TÜİK açıklaması bekleniyorsa en fazla
+      1 ay (ayın 1-2'sinde 2 ay) geriye gidilir."""
+    if manual > 0:
+        return manual, "elle girildi"
+    if not index_map:
+        return None, None
+    ym, val, exact = lookup_index(index_map, d)
+    if val is None:
+        st.error(f"{label}: {d.strftime('%m/%Y')} veya öncesine ait endeks bulunamadı.")
+        return None, None
+    lag = (d.year - int(ym[:4])) * 12 + (d.month - int(ym[5:7]))
+    now = today_tr()
+    is_current_month = (d.year, d.month) == (now.year, now.month)
+    max_lag = (2 if now.day < 3 else 1) if is_current_month else 0
+    if lag > max_lag:
+        st.error(
+            f"❌ {label}: seride {d.strftime('%m/%Y')} için veri yok; son veri {ym} "
+            f"({lag} ay geride). Seri güncel değil veya yanlış seri kodu girilmiş "
+            "olabilir. Eski veriyle hesap yapılmadı; seri kodunu düzeltin veya "
+            "endeksi elle girin."
+        )
+        return None, None
+    if lag > 0:
+        st.info(
+            f"ℹ️ {label}: {d.strftime('%m/%Y')} endeksi henüz yayımlanmadı; "
+            f"son yayımlanan ay ({ym}) kullanıldı."
+        )
+    return val, ym
+
+
 def pct(new, old):
     return (new / old - 1) * 100 if old else 0.0
 
+
+def to_net(price, status, rate):
+    """Fiyatı KDV hariç esasa çevirir."""
+    return price / (1 + rate / 100) if status == "KDV dahil" else price
+
+
+def classify(offer, mid, upper, vhigh_margin):
+    if offer <= mid:
+        return "UYGUN"
+    if offer <= upper:
+        return "SINIRDA UYGUN"
+    if offer <= upper * (1 + vhigh_margin / 100):
+        return "YÜKSEK"
+    return "ÇOK YÜKSEK"
+
+
+CLASS_STYLE = {
+    "UYGUN": ("#16a34a", "✅"),
+    "SINIRDA UYGUN": ("#d97706", "⚠️"),
+    "YÜKSEK": ("#dc2626", "🚨"),
+    "ÇOK YÜKSEK": ("#991b1b", "🚨"),
+}
+CLASS_TEXT = {
+    "UYGUN": "Teklif, referans fiyat aralığının orta değerine eşit veya altındadır.",
+    "SINIRDA UYGUN": "Teklif, referans aralığının üst bölümünde (orta değer ile üst sınır arasında).",
+    "YÜKSEK": "Teklif, referans aralığının üst sınırını aşıyor. Maliyet veya piyasa gerekçesi aranmalıdır.",
+    "ÇOK YÜKSEK": "Teklif, referans aralığının üst sınırının çok üzerinde. Gerekçelendirilmeli veya yeniden değerlendirilmelidir.",
+}
 
 # -------------------------------------------------
 # BAŞLIK
 # -------------------------------------------------
 st.title("⚖️ Kamu Alımları Fiyat Analiz Aracı")
 st.caption(
-    "TCMB EVDS verileriyle kur ve enflasyon bazlı **yaklaşık** fiyat kontrolü."
-    " Resmi bir belge veya hukuki görüş yerine geçmez."
+    "TCMB EVDS verileriyle kur ve enflasyon bazlı **yaklaşık** fiyat kontrolü. "
+    "Ekonomik göstergelere dayalı referans aralığıdır; piyasa fiyatı kanıtı veya "
+    "hukuki uygunluk kararı değildir."
 )
 
 # -------------------------------------------------
-# DENETİM AYARLARI (ana sayfada)
+# API ANAHTARI VE SERİ KODLARI
 # -------------------------------------------------
-api_key = get_api_key()
+api_key = get_setting("EVDS_API_KEY")
 if not api_key:
     with st.expander("🔑 EVDS API Anahtarı (Secrets'ta bulunamadı)", expanded=True):
         api_key = st.text_input("EVDS API Anahtarı", type="password")
 
-st.subheader("⚙️ Denetim Ayarları")
-baz_gosterge = st.selectbox(
-    "Esas Alınacak Gösterge",
-    [
-        "Yİ-ÜFE (Üretici Fiyat Endeksi)",
-        "TÜFE (Tüketici Fiyat Endeksi)",
-        "Dolar (USD/TRY Kuru)",
-        "Ortalama (Yİ-ÜFE, TÜFE ve Dolar)",
-    ],
-)
+with st.expander("🔧 Gelişmiş ayarlar (seri kodları, sınıflandırma eşikleri)"):
+    st.caption(
+        "Seri kodlarını EVDS 'Veri Kategorileri'nden doğrulayın. TÜFE için "
+        "2025=100 serisinin kodu girilmelidir."
+    )
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        series_tufe = st.text_input(
+            "TÜFE seri kodu", get_setting("EVDS_SERIES_TUFE", DEFAULT_SERIES["TUFE"])
+        )
+        series_yiufe = st.text_input(
+            "Yİ-ÜFE seri kodu", get_setting("EVDS_SERIES_YIUFE", DEFAULT_SERIES["YIUFE"])
+        )
+    with sc2:
+        series_usd = st.text_input(
+            "USD seri kodu (döviz satış)", get_setting("EVDS_SERIES_USD", DEFAULT_SERIES["USD"])
+        )
+        series_eur = st.text_input(
+            "EUR seri kodu (döviz satış)", get_setting("EVDS_SERIES_EUR", DEFAULT_SERIES["EUR"])
+        )
+    th1, th2 = st.columns(2)
+    with th1:
+        vhigh_margin = st.number_input(
+            "ÇOK YÜKSEK eşiği: üst sınırın % kaç üzeri?",
+            min_value=0.0,
+            value=25.0,
+            step=1.0,
+            help="Kurum uygulamasına veya mevzuata göre belirleyin.",
+        )
+    with th2:
+        low_margin = st.number_input(
+            "Aşırı düşük teklif uyarısı: alt sınırın % kaç altı?",
+            min_value=0.0,
+            value=30.0,
+            step=1.0,
+        )
 
 # -------------------------------------------------
 # GİRDİLER
@@ -189,19 +312,28 @@ col1, col2 = st.columns(2)
 with col1:
     st.subheader("📝 Geçmiş Alım Bilgileri")
     initial_date = st.date_input(
-        "Son Alım Tarihi", value=date(2026, 3, 19), format="DD/MM/YYYY"
+        "Son Alım Tarihi", value=date(2024, 3, 20), format="DD/MM/YYYY"
     )
     initial_price = st.number_input(
-        "Son Alım Birim Fiyatı (₺)", min_value=0.0, value=12940.0, step=1.0
+        "Son Alım Birim Fiyatı (₺)", min_value=0.0, value=1120.0, step=1.0
     )
+    initial_vat = st.selectbox("Geçmiş fiyat KDV durumu", ["KDV hariç", "KDV dahil"], key="v1")
 with col2:
     st.subheader("📅 Güncel Teklif Bilgileri")
     tender_date = st.date_input(
-        "İhale / Güncelleme Tarihi", value=date.today(), format="DD/MM/YYYY"
+        "İhale / Güncelleme Tarihi", value=today_tr(), format="DD/MM/YYYY"
     )
     new_offer_price = st.number_input(
-        "Firma Teklif Fiyatı (₺)", min_value=0.0, value=15500.0, step=1.0
+        "Firma Teklif Birim Fiyatı (₺)", min_value=0.0, value=2400.0, step=1.0
     )
+    offer_vat = st.selectbox("Teklif KDV durumu", ["KDV hariç", "KDV dahil"], key="v2")
+
+vat_rate = st.number_input(
+    "KDV oranı (%) (yalnızca 'KDV dahil' seçiliyse kullanılır)",
+    min_value=0.0,
+    value=20.0,
+    step=1.0,
+)
 
 if tender_date < initial_date:
     st.error("İhale tarihi son alım tarihinden önce olamaz.")
@@ -209,6 +341,18 @@ if tender_date < initial_date:
 if initial_price <= 0:
     st.error("Son alım birim fiyatı sıfırdan büyük olmalıdır.")
     st.stop()
+if new_offer_price <= 0:
+    st.error("Firma teklif fiyatı sıfırdan büyük olmalıdır.")
+    st.stop()
+
+# Her iki fiyatı KDV hariç esasa getir
+initial_net = to_net(initial_price, initial_vat, vat_rate)
+offer_net = to_net(new_offer_price, offer_vat, vat_rate)
+if initial_vat == "KDV dahil" or offer_vat == "KDV dahil":
+    st.info(
+        f"KDV esası: karşılaştırma KDV hariç yapıldı (oran %{vat_rate:g}). "
+        f"Geçmiş fiyat: {initial_net:,.2f} ₺, teklif: {offer_net:,.2f} ₺ (KDV hariç)."
+    )
 
 # -------------------------------------------------
 # VERİ ÇEKME (EVDS)
@@ -219,14 +363,20 @@ errors = []
 if api_key:
     with st.spinner("EVDS verileri çekiliyor..."):
         try:
-            tufe_map = fetch_monthly_index(api_key, SERIES_TUFE)
-            yiufe_map = fetch_monthly_index(api_key, SERIES_YIUFE)
-        except Exception as e:
-            errors.append(f"Endeks verisi alınamadı: {e}")
+            tufe_map = fetch_monthly_index(api_key, series_tufe)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"TÜFE verisi alınamadı: {e}")
         try:
-            fx_old = fetch_fx(api_key, initial_date)
-            fx_new = fetch_fx(api_key, tender_date)
-        except Exception as e:
+            yiufe_map = fetch_monthly_index(api_key, series_yiufe)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"Yİ-ÜFE verisi alınamadı: {e}")
+        try:
+            fx_old = fetch_fx(api_key, initial_date, series_usd, series_eur)
+            fx_new = fetch_fx(api_key, tender_date, series_usd, series_eur)
+            for f in (fx_old, fx_new):
+                for m in f.get("errors", []):
+                    errors.append(f"Kur verisi: {m}")
+        except Exception as e:  # noqa: BLE001
             errors.append(f"Kur verisi alınamadı: {e}")
 else:
     errors.append("EVDS API anahtarı girilmedi; veriler elle girilmelidir.")
@@ -238,121 +388,138 @@ for msg in errors:
 # MANUEL GİRİŞ / GEÇERSİZ KILMA (0 = EVDS değerini kullan)
 # -------------------------------------------------
 with st.expander("✍️ Verileri elle gir / EVDS değerini geçersiz kıl (0 = otomatik)"):
-    st.caption("EVDS erişilemezse veya resmi bir değeri elle girmek isterseniz kullanın.")
+    st.caption(
+        "EVDS erişilemezse veya resmi bir değeri elle girmek isterseniz kullanın. "
+        "Kurlar için TCMB döviz SATIŞ kurunu girin."
+    )
     mc1, mc2 = st.columns(2)
     with mc1:
-        man_tufe_old = st.number_input("TÜFE – geçmiş", min_value=0.0, value=0.0, format="%.4f")
+        man_tufe_old = st.number_input("TÜFE – geçmiş", min_value=0.0, value=0.0, format="%.6f")
         man_yiufe_old = st.number_input("Yİ-ÜFE – geçmiş", min_value=0.0, value=0.0, format="%.4f")
         man_usd_old = st.number_input("USD/TRY – geçmiş", min_value=0.0, value=0.0, format="%.4f")
         man_eur_old = st.number_input("EUR/TRY – geçmiş", min_value=0.0, value=0.0, format="%.4f")
     with mc2:
-        man_tufe_new = st.number_input("TÜFE – güncel", min_value=0.0, value=0.0, format="%.4f")
+        man_tufe_new = st.number_input("TÜFE – güncel", min_value=0.0, value=0.0, format="%.6f")
         man_yiufe_new = st.number_input("Yİ-ÜFE – güncel", min_value=0.0, value=0.0, format="%.4f")
         man_usd_new = st.number_input("USD/TRY – güncel", min_value=0.0, value=0.0, format="%.4f")
         man_eur_new = st.number_input("EUR/TRY – güncel", min_value=0.0, value=0.0, format="%.4f")
-
-
-def resolve_index(index_map, d, manual, label):
-    if manual > 0:
-        return manual
-    ym, val, exact = lookup_index(index_map, d)
-    if val is None:
-        return None
-    if not exact:
-        st.warning(
-            f"⚠️ {label}: {d.strftime('%m/%Y')} endeksi henüz yayımlanmamış;"
-            f" son yayımlanan ay ({ym}) kullanıldı."
-        )
-    return val
-
-
-tufe_old = resolve_index(tufe_map, initial_date, man_tufe_old, "TÜFE (geçmiş)")
-tufe_new = resolve_index(tufe_map, tender_date, man_tufe_new, "TÜFE (güncel)")
-yiufe_old = resolve_index(yiufe_map, initial_date, man_yiufe_old, "Yİ-ÜFE (geçmiş)")
-yiufe_new = resolve_index(yiufe_map, tender_date, man_yiufe_new, "Yİ-ÜFE (güncel)")
-
-if None in (tufe_old, tufe_new, yiufe_old, yiufe_new):
-    st.error(
-        "Endeks değerleri bulunamadı. API anahtarını kontrol edin veya"
-        " yukarıdaki bölümden endeksleri elle girin."
+    st.caption(
+        "TÜFE'yi elle girerken geçmiş ve güncel değer **aynı seriden** "
+        "(ör. ikisi de 2025=100) olmalıdır."
     )
-    st.stop()
+    allow_partial = st.checkbox(
+        "Doğrulanamayan göstergeler olsa bile mevcut göstergelerle devam et",
+        value=False,
+        help="İşaretlenirse referans aralığı eksik göstergeler nedeniyle sınırlı olur.",
+    )
 
 
 def fx_value(fx, key, manual):
     if manual > 0:
         return manual
-    return fx[key] if fx else None
+    return fx.get(key) if fx else None
 
-
-usd_old = fx_value(fx_old, "USD", man_usd_old)
-usd_new = fx_value(fx_new, "USD", man_usd_new)
-eur_old = fx_value(fx_old, "EUR", man_eur_old)
-eur_new = fx_value(fx_new, "EUR", man_eur_new)
-fx_ok = None not in (usd_old, usd_new, eur_old, eur_new)
-if not fx_ok:
-    st.info("Kur verisi bulunamadı; kur göstergeleri ve dolar bazlı karşılaştırma gizlendi.")
 
 # -------------------------------------------------
-# GÖSTERGELER
+# GÖSTERGELERİN HAZIRLANMASI
+# -------------------------------------------------
+indicators = {}  # ad -> dict(old, new, old_lbl, new_lbl)
+missing = []
+
+v_old, l_old = resolve_index(yiufe_map, initial_date, man_yiufe_old, "Yİ-ÜFE (geçmiş)")
+v_new, l_new = resolve_index(yiufe_map, tender_date, man_yiufe_new, "Yİ-ÜFE (güncel)")
+if None in (v_old, v_new):
+    missing.append("Yİ-ÜFE")
+else:
+    indicators["Yİ-ÜFE"] = dict(old=v_old, new=v_new, old_lbl=l_old, new_lbl=l_new)
+
+v_old, l_old = resolve_index(tufe_map, initial_date, man_tufe_old, "TÜFE (geçmiş)")
+v_new, l_new = resolve_index(tufe_map, tender_date, man_tufe_new, "TÜFE (güncel)")
+if None in (v_old, v_new):
+    missing.append("TÜFE")
+else:
+    indicators["TÜFE"] = dict(old=v_old, new=v_new, old_lbl=l_old, new_lbl=l_new)
+
+for cur, m_old, m_new in (("USD", man_usd_old, man_usd_new), ("EUR", man_eur_old, man_eur_new)):
+    o = fx_value(fx_old, cur, m_old)
+    n = fx_value(fx_new, cur, m_new)
+    if None in (o, n):
+        missing.append(f"{cur}/TL")
+    else:
+        o_lbl = "elle girildi" if m_old > 0 else (fx_old or {}).get(cur + "_date", "")
+        n_lbl = "elle girildi" if m_new > 0 else (fx_new or {}).get(cur + "_date", "")
+        indicators[f"{cur}/TL"] = dict(old=o, new=n, old_lbl=o_lbl, new_lbl=n_lbl)
+
+if not indicators:
+    st.error("Hiçbir gösterge doğrulanamadı. API anahtarı, seri kodları veya elle giriş alanlarını kontrol edin.")
+    st.stop()
+if missing and not allow_partial:
+    st.error(
+        "Doğrulanamayan gösterge(ler): **" + ", ".join(missing) + "**. "
+        "Hesap kesin sonuç olarak gösterilmedi. Verileri elle girin veya "
+        "'eksik göstergelerle devam et' seçeneğini işaretleyin."
+    )
+    st.stop()
+if missing:
+    st.warning(
+        "⚠️ Eksik veri uyarısı: " + ", ".join(missing) + " doğrulanamadı. "
+        "Referans aralığı yalnızca mevcut göstergelerle oluşturuldu ve sınırlıdır."
+    )
+
+# Kur tarihi şeffaflığı
+fx_rows = []
+for cur in ("USD", "EUR"):
+    for lbl, d_target, fx in (("Geçmiş", initial_date, fx_old), ("Güncel", tender_date, fx_new)):
+        if fx and cur in fx:
+            used = fx.get(cur + "_date", "")
+            used_d = parse_evds_date(used)
+            gap = (d_target - used_d).days if used_d else None
+            fx_rows.append(
+                {
+                    "Kur": f"{cur}/TL ({lbl})",
+                    "Hedef tarih": d_target.strftime("%d.%m.%Y"),
+                    "EVDS'ten gelen kur tarihi": used,
+                    "Değer": f"{fx[cur]:.4f}",
+                    "Gün farkı": gap,
+                }
+            )
+
+# -------------------------------------------------
+# GÖSTERGE KARTLARI
 # -------------------------------------------------
 st.divider()
-st.subheader("📈 Ekonomik Göstergeler (TCMB EVDS)")
-g1, g2, g3, g4 = st.columns(4)
-
-
-def show_metric(col, title, new, old, fmt):
-    col.metric(
-        title,
-        f"{new:{fmt}}",
-        delta=f"{pct(new, old):+.2f}% (geçmiş: {old:{fmt}})",
+st.subheader("📈 Ekonomik Göstergeler (TCMB EVDS / TÜİK)")
+cols = st.columns(len(indicators))
+for c, (name, v) in zip(cols, indicators.items()):
+    fmt = ".4f" if "TL" in name else (".6f" if name == "TÜFE" else ".2f")
+    c.metric(
+        name,
+        f"{v['new']:{fmt}}",
+        delta=f"{pct(v['new'], v['old']):+.2f}% (geçmiş: {v['old']:{fmt}})",
         delta_color="off",
     )
+    c.caption(f"Geçmiş: {v['old_lbl']} → Güncel: {v['new_lbl']}")
 
-
-if fx_ok:
-    show_metric(g1, "USD/TRY", usd_new, usd_old, ".4f")
-    show_metric(g2, "EUR/TRY", eur_new, eur_old, ".4f")
-show_metric(g3, "Yİ-ÜFE", yiufe_new, yiufe_old, ".2f")
-show_metric(g4, "TÜFE", tufe_new, tufe_old, ".2f")
-
-if fx_ok and fx_old and fx_new and not (man_usd_old or man_usd_new):
-    st.caption(
-        f"Kur tarihleri: geçmiş {fx_old['USD_date']}, güncel {fx_new['USD_date']}"
-        " (hafta sonu/tatilde önceki iş günü kullanılır)."
-    )
+if fx_rows:
+    with st.expander("🔎 Kur tarihi kontrolü (hedef tarih ↔ EVDS tarihi)"):
+        st.dataframe(pd.DataFrame(fx_rows), hide_index=True)
+        st.caption(
+            "EVDS günlük kurları, 15:30'da açıklanan kuru ertesi güne yazabilir. "
+            "Hedef tarih ile gelen tarih arasında beklenmeyen fark varsa kuru "
+            "tcmb.gov.tr/kurlar arşivinden doğrulayın ve gerekirse elle girin."
+        )
 
 # -------------------------------------------------
 # HESAPLAMA
 # -------------------------------------------------
-yiufe_price = initial_price * (yiufe_new / yiufe_old)
-tufe_price = initial_price * (tufe_new / tufe_old)
+prices = {name: initial_net * (v["new"] / v["old"]) for name, v in indicators.items()}
+alt = min(prices.values())
+ust = max(prices.values())
+orta = statistics.median(prices.values())
 
-usd_price = initial_price * (usd_new / usd_old) if fx_ok else None
-
-if baz_gosterge.startswith("Yİ-ÜFE"):
-    aktif_baz_fiyat = yiufe_price
-elif baz_gosterge.startswith("TÜFE"):
-    aktif_baz_fiyat = tufe_price
-else:
-    if not fx_ok:
-        st.error(
-            "Seçilen gösterge için kur verisi gerekli ancak bulunamadı."
-            " Kurları elle girin veya Yİ-ÜFE / TÜFE seçeneğini kullanın."
-        )
-        st.stop()
-    if baz_gosterge.startswith("Dolar"):
-        aktif_baz_fiyat = usd_price
-    else:
-        aktif_baz_fiyat = (yiufe_price + tufe_price + usd_price) / 3
-
-resmi_artis = pct(aktif_baz_fiyat, initial_price)
-ortalama_fiyat = (
-    (yiufe_price + tufe_price + usd_price) / 3 if fx_ok else None
-)
-
-max_makul_sinir = aktif_baz_fiyat
-firma_artis_orani = pct(new_offer_price, initial_price)
+firma_artis = pct(offer_net, initial_net)
+karar = classify(offer_net, orta, ust, vhigh_margin)
+renk, ikon = CLASS_STYLE[karar]
 
 # -------------------------------------------------
 # SONUÇ KARTLARI
@@ -360,109 +527,149 @@ firma_artis_orani = pct(new_offer_price, initial_price)
 st.divider()
 st.subheader("🎯 Fiyat Kontrol Sonucu")
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Firma Artış Oranı", f"%{firma_artis_orani:.2f}")
-m2.metric("Seçili Gösterge Artışı", f"%{resmi_artis:.2f}")
-m3.metric("Güncel Tavan Fiyat", f"{max_makul_sinir:,.2f} ₺")
-m4.metric("Firma Teklifi", f"{new_offer_price:,.2f} ₺")
+m1.metric("Firma Artış Oranı", f"%{firma_artis:.2f}")
+m2.metric("Referans Alt Sınır", f"{alt:,.2f} ₺")
+m3.metric("Referans Orta Değer (medyan)", f"{orta:,.2f} ₺")
+m4.metric("Referans Üst Sınır", f"{ust:,.2f} ₺")
 
-if fx_ok:
+n1, n2 = st.columns(2)
+n1.metric("Firma Teklifi (KDV hariç)", f"{offer_net:,.2f} ₺")
+n2.metric(
+    "Teklifin üst sınırdan farkı",
+    f"{offer_net - ust:+,.2f} ₺",
+    delta=f"{pct(offer_net, ust):+.2f}%",
+    delta_color="off",
+)
+
+usd_ind = indicators.get("USD/TL")
+if usd_ind:
     d1, d2 = st.columns(2)
-    d1.metric(
-        "Son alım fiyatı (USD)",
-        f"{initial_price / usd_old:,.2f} $",
-    )
+    d1.metric("Son alım fiyatı (USD)", f"{initial_net / usd_ind['old']:,.2f} $")
     d2.metric(
         "Firma teklifi (USD)",
-        f"{new_offer_price / usd_new:,.2f} $",
-        delta=f"{pct(new_offer_price / usd_new, initial_price / usd_old):+.2f}%",
+        f"{offer_net / usd_ind['new']:,.2f} $",
+        delta=f"{pct(offer_net / usd_ind['new'], initial_net / usd_ind['old']):+.2f}%",
         delta_color="off",
     )
 
-fark = new_offer_price - aktif_baz_fiyat
-fark_pct = pct(new_offer_price, aktif_baz_fiyat)
-uygun = fark <= 0
-renk = "#16a34a" if uygun else "#dc2626"
-ikon, baslik = ("✅", "UYGUN") if uygun else ("🚨", "YÜKSEK")
-aciklama = (
-    "Teklif, seçilen göstergeyle güncellenmiş fiyatın altında veya eşittir."
-    if uygun
-    else "Teklif, seçilen göstergeyle güncellenmiş fiyatı aşmaktadır."
-    " Gerekçelendirilmeli veya yeniden değerlendirilmelidir."
-)
-gosterge_adi = baz_gosterge.split(" (")[0]
 st.markdown(
     f"""
 <div style="border-left:8px solid {renk};background:{renk}1f;
 padding:18px 22px;border-radius:10px;margin:14px 0;">
-  <div style="font-size:1.7rem;font-weight:700;color:{renk};">{ikon} {baslik}</div>
-  <div style="font-size:1.15rem;margin-top:6px;">
-    Tavandan fark: <b>{fark:+,.2f} ₺</b> ({fark_pct:+.2f}%)
+  <div style="font-size:1.7rem;font-weight:700;color:{renk};">{ikon} {karar}</div>
+  <div style="font-size:1.1rem;margin-top:6px;">
+    Medyana göre: <b>{offer_net - orta:+,.2f} ₺</b> ({pct(offer_net, orta):+.2f}%) ·
+    Üst sınıra göre: <b>{offer_net - ust:+,.2f} ₺</b> ({pct(offer_net, ust):+.2f}%)
   </div>
-  <div style="opacity:.85;margin-top:4px;">
-    Esas alınan gösterge: <b>{gosterge_adi}</b> · {aciklama}
-  </div>
+  <div style="opacity:.85;margin-top:4px;">{CLASS_TEXT[karar]}</div>
 </div>
 """,
     unsafe_allow_html=True,
 )
+if offer_net < alt * (1 - low_margin / 100):
+    st.warning(
+        f"⚠️ Teklif, referans alt sınırın %{low_margin:g}'inden fazla altında "
+        "(aşırı düşük teklif riski). Ürün/marka/model eşdeğerliği ve maliyet "
+        "açıklaması kontrol edilmelidir."
+    )
+st.caption(
+    "Bu sınıflandırma bir fiyat analizidir, hukuki uygunluk kararı değildir. "
+    "Göstergeler her ürün için eşit ağırlıkta anlamlı değildir: USD/EUR ithal "
+    "ürünlerde, Yİ-ÜFE üretici maliyetlerinde, TÜFE tüketici fiyatlarında daha "
+    "anlamlıdır. Ürün özellikleri, marka/model ve teslim koşullarının aynılığı "
+    "ayrıca doğrulanmalıdır."
+)
 
 # -------------------------------------------------
-# TABLO VE GRAFİK
+# KARŞILAŞTIRMA TABLOSU
 # -------------------------------------------------
-rows = [
-    ("Son Alım Fiyatı", initial_price),
-    ("Yİ-ÜFE Bazlı Güncel Fiyat", yiufe_price),
-    ("TÜFE Bazlı Güncel Fiyat", tufe_price),
-]
-if fx_ok:
-    rows += [
-        ("Dolar Bazlı Güncel Fiyat", usd_price),
-        ("Ortalama Bazlı Güncel Fiyat", ortalama_fiyat),
-    ]
-rows += [
-    ("Güncel Tavan Fiyat", max_makul_sinir),
-    ("Firma Teklifi", new_offer_price),
-]
-df = pd.DataFrame(rows, columns=["Kriter", "Tutar (₺)"])
+table_rows = []
+for name, v in indicators.items():
+    upd = prices[name]
+    table_rows.append(
+        {
+            "Gösterge": name,
+            "Değişim (%)": pct(v["new"], v["old"]),
+            "Güncel karşılık (₺)": upd,
+            "Firma teklifi (₺)": offer_net,
+            "Fark (₺)": offer_net - upd,
+            "Fark (%)": pct(offer_net, upd),
+        }
+    )
+df_tbl = pd.DataFrame(table_rows)
 
 st.divider()
 st.subheader("📋 Karşılaştırma Tablosu")
-st.dataframe(df.style.format({"Tutar (₺)": "{:,.2f} ₺"}), width="stretch")
+st.dataframe(
+    df_tbl.style.format(
+        {
+            "Değişim (%)": "{:,.2f}",
+            "Güncel karşılık (₺)": "{:,.2f}",
+            "Firma teklifi (₺)": "{:,.2f}",
+            "Fark (₺)": "{:+,.2f}",
+            "Fark (%)": "{:+,.2f}",
+        }
+    ),
+    hide_index=True,
+    width="stretch",
+)
+st.caption(
+    f"Firma artış oranı: %{firma_artis:.2f}. Pozitif fark teklifin ilgili "
+    "göstergeye göre güncellenmiş fiyatın üzerinde, negatif fark altında olduğunu gösterir."
+)
 
+with st.expander("🧮 Ara hesaplar"):
+    for name, v in indicators.items():
+        st.write(
+            f"**{name}:** {v['new']} / {v['old']} = {v['new'] / v['old']:.6f} → "
+            f"{initial_net:,.4f} × {v['new'] / v['old']:.6f} = {prices[name]:,.4f} ₺"
+        )
+
+# -------------------------------------------------
+# GRAFİKLER
+# -------------------------------------------------
 tab1, tab2 = st.tabs(["📊 Fiyat Karşılaştırması", "📈 Zaman Çizgisi"])
 
-# ---- Sekme 1: sütun grafiği ----
 with tab1:
-    renkler = {
-        "Son Alım Fiyatı": "#94a3b8",
-        "Yİ-ÜFE Bazlı Güncel Fiyat": "#60a5fa",
-        "TÜFE Bazlı Güncel Fiyat": "#60a5fa",
-        "Dolar Bazlı Güncel Fiyat": "#60a5fa",
-        "Ortalama Bazlı Güncel Fiyat": "#60a5fa",
-        "Güncel Tavan Fiyat": "#6366f1",
-        "Firma Teklifi": "#16a34a" if uygun else "#dc2626",
-    }
-    dfp = df.sort_values("Tutar (₺)")
+    rows = [("Son Alım Fiyatı", initial_net)]
+    rows += [(f"{n} bazlı", p) for n, p in prices.items()]
+    rows += [("Firma Teklifi", offer_net)]
+    dfp = pd.DataFrame(rows, columns=["Kriter", "Tutar"]).sort_values("Tutar")
+    colors = []
+    for k in dfp["Kriter"]:
+        if k == "Son Alım Fiyatı":
+            colors.append("#94a3b8")
+        elif k == "Firma Teklifi":
+            colors.append(renk)
+        else:
+            colors.append("#60a5fa")
     fig = go.Figure(
         go.Bar(
             x=dfp["Kriter"],
-            y=dfp["Tutar (₺)"],
-            marker_color=[renkler[k] for k in dfp["Kriter"]],
-            text=[f"{v:,.0f} ₺" for v in dfp["Tutar (₺)"]],
+            y=dfp["Tutar"],
+            marker_color=colors,
+            text=[f"{v:,.0f} ₺" for v in dfp["Tutar"]],
             textposition="outside",
             cliponaxis=False,
             hovertemplate="%{x}<br>%{y:,.2f} ₺<extra></extra>",
         )
     )
     fig.add_hline(
-        y=max_makul_sinir,
+        y=ust,
         line_color="#dc2626",
         line_dash="dash",
-        annotation_text=f"Tavan: {max_makul_sinir:,.0f} ₺",
+        annotation_text=f"Üst sınır: {ust:,.0f} ₺",
         annotation_position="top left",
     )
+    fig.add_hline(
+        y=alt,
+        line_color="#16a34a",
+        line_dash="dot",
+        annotation_text=f"Alt sınır: {alt:,.0f} ₺",
+        annotation_position="bottom left",
+    )
     fig.update_layout(
-        title="Firma Teklifinin Güncel Fiyatlarla Karşılaştırması",
+        title="Firma Teklifinin Güncellenmiş Referans Fiyatlarla Karşılaştırması (KDV hariç)",
         showlegend=False,
         height=480,
         yaxis_title="Tutar (₺)",
@@ -471,21 +678,41 @@ with tab1:
     )
     st.plotly_chart(fig, width="stretch")
 
-# ---- Sekme 2: başlangıç = 100 zaman çizgisi ----
+    chg = pd.DataFrame(
+        [{"Kriter": n, "Değişim (%)": pct(v["new"], v["old"])} for n, v in indicators.items()]
+        + [{"Kriter": "Firma teklifi", "Değişim (%)": firma_artis}]
+    )
+    fig_c = px.bar(
+        chg,
+        x="Kriter",
+        y="Değişim (%)",
+        text=chg["Değişim (%)"].map(lambda x: f"%{x:,.2f}"),
+        title="Toplam Değişim Oranları",
+    )
+    fig_c.update_traces(textposition="outside", cliponaxis=False)
+    fig_c.update_layout(height=420, showlegend=False, margin=dict(t=70, b=40))
+    st.plotly_chart(fig_c, width="stretch")
+
 with tab2:
-    keys = [str(m) for m in pd.period_range(
-        initial_date.strftime("%Y-%m"), tender_date.strftime("%Y-%m"), freq="M"
-    )]
-    defs = [("Yİ-ÜFE", yiufe_map), ("TÜFE", tufe_map)]
-    if api_key and fx_ok:
-        try:
-            usd_map = fetch_usd_monthly(
-                api_key, initial_date.replace(day=1), tender_date
-            )
-            if usd_map:
-                defs.append(("Dolar (aylık ort.)", usd_map))
-        except Exception:
-            pass
+    keys = [
+        str(m)
+        for m in pd.period_range(
+            initial_date.strftime("%Y-%m"), tender_date.strftime("%Y-%m"), freq="M"
+        )
+    ]
+    defs = []
+    if yiufe_map:
+        defs.append(("Yİ-ÜFE", yiufe_map))
+    if tufe_map:
+        defs.append(("TÜFE", tufe_map))
+    if api_key:
+        for cur, series in (("USD", series_usd), ("EUR", series_eur)):
+            try:
+                mp = fetch_fx_monthly(api_key, series, initial_date.replace(day=1), tender_date)
+                if mp:
+                    defs.append((f"{cur} (aylık ort.)", mp))
+            except Exception:  # noqa: BLE001
+                pass
 
     rows_tl = []
     for name, mp in defs:
@@ -505,11 +732,11 @@ with tab2:
 
     if df_tl.empty or df_tl["Ay"].nunique() < 2:
         st.info(
-            "Zaman çizgisi için en az iki farklı ay ve EVDS verisi gerekir."
-            " Tarih aralığı tek aya denk geliyor veya veri alınamadı."
+            "Zaman çizgisi için en az iki farklı ay ve EVDS verisi gerekir. "
+            "Tarih aralığı tek aya denk geliyor veya veri alınamadı."
         )
     else:
-        teklif_endeks = new_offer_price / initial_price * 100
+        teklif_endeks = offer_net / initial_net * 100
         fig2 = px.line(
             df_tl,
             x="Ay",
@@ -520,7 +747,7 @@ with tab2:
         )
         fig2.add_hline(
             y=teklif_endeks,
-            line_color="#16a34a" if uygun else "#dc2626",
+            line_color=renk,
             line_dash="dash",
             annotation_text=f"Firma teklifi: {teklif_endeks:,.1f}",
             annotation_position="top left",
@@ -534,15 +761,15 @@ with tab2:
         )
         st.plotly_chart(fig2, width="stretch")
         st.caption(
-            "Kesikli çizgi firma teklifinin son alım fiyatına göre seviyesini"
-            " gösterir. Çizginin üzerinde kalan göstergeler, teklifin o"
-            " göstergeden daha az arttığını; altında kalanlar ise teklifin"
-            " daha fazla arttığını ifade eder."
+            "Kesikli çizgi firma teklifinin son alım fiyatına göre seviyesini gösterir. "
+            "Çizginin üzerinde kalan göstergeler teklifin o göstergeden daha az "
+            "arttığını, altında kalanlar ise daha fazla arttığını ifade eder. "
+            "Seri değişikliği (ör. TÜFE baz yılı) varsa eski seri bu grafikte "
+            "güncel dönemi göstermeyebilir."
         )
 
 st.caption(
-    "Bu araç, TCMB EVDS'den alınan kur ve TÜİK endeks verileriyle yaklaşık bir"
-    " fiyat kontrolü sunar. Fiyat farkı"
-    " ve piyasa fiyat araştırması işlemleri için ilgili mevzuat ve kurumunuzun"
-    " ilgili birimi esas alınmalıdır."
+    "Bu araç, TCMB EVDS'den alınan kur ve TÜİK endeks verileriyle yaklaşık bir fiyat "
+    "kontrolü sunar. Kuruma sunulacak hesaplarda kur ve endeks değerlerini TCMB "
+    "(tcmb.gov.tr/kurlar) ve TÜİK veri portalından ayrıca doğrulayın."
 )
