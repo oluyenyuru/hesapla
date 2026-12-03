@@ -125,7 +125,7 @@ def _monthly_dict(df, series):
     return out
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_monthly_index(api_key, series):
     """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü."""
     df = evds_request(api_key, series, date(2003, 1, 1), today_tr(), frequency=5)
@@ -200,7 +200,8 @@ def resolve_index(index_map, d, manual, label):
     lag = (d.year - int(ym[:4])) * 12 + (d.month - int(ym[5:7]))
     now = today_tr()
     is_current_month = (d.year, d.month) == (now.year, now.month)
-    max_lag = (2 if now.day < 3 else 1) if is_current_month else 0
+    # TÜİK endeksleri ayın 3'ünde açıklar; EVDS'e yansıması birkaç gün sürebilir.
+    max_lag = (2 if now.day <= 5 else 1) if is_current_month else 0
     if lag > max_lag:
         st.error(
             f"❌ {label}: seride {d.strftime('%m/%Y')} için veri yok; son veri {ym} "
