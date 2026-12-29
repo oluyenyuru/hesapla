@@ -137,25 +137,46 @@ def _anchors_ok(mp):
     return all(k in mp and abs(mp[k] / v - 1) < 0.001 for k, v in YIUFE_ANCHORS.items())
 
 
+def _ci(d, key, default=""):
+    """Büyük/küçük harf duyarsız sözlük erişimi (EVDS alan adı biçimi değişebilir)."""
+    if not isinstance(d, dict):
+        return default
+    for k, v in d.items():
+        if str(k).lower() == key.lower():
+            return v
+    return default
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def discover_yiufe_candidates(api_key):
-    """EVDS meta verisinden 'Yurt İçi Üretici Fiyat Endeksi' veri gruplarındaki serileri listeler."""
+    """EVDS meta verisinden (datagroups, serieList: resmî EVDS Web Servis Kılavuzu)
+    'Üretici Fiyat' veri gruplarındaki serileri listeler. 'Yurt İçi' grupları öne alınır;
+    Yurt Dışı grupları hariç tutulur. Seçim ayrıca resmî değer doğrulamasından geçer."""
     groups = evds_get_json(api_key, "datagroups/mode=0&type=json")
-    cands = []
+    wanted = []
     for g in groups:
-        name = _tr_lower(g.get("DATAGROUP_NAME", ""))
-        if "yurt içi üretici fiyat" in name:
-            code = g.get("DATAGROUP_CODE")
-            for sr in evds_get_json(api_key, f"serieList/type=json&code={code}"):
-                cands.append(
-                    {
-                        "Veri grubu": code,
-                        "Seri kodu": sr.get("SERIE_CODE"),
-                        "Seri adı": sr.get("SERIE_NAME"),
-                        "Frekans": sr.get("FREQUENCY_STR"),
-                        "Bitiş": sr.get("END_DATE"),
-                    }
-                )
+        name = _tr_lower(_ci(g, "DATAGROUP_NAME"))
+        if "üretici" in name and "dışı" not in name:
+            wanted.append((0 if "yurt içi" in name else 1, _ci(g, "DATAGROUP_CODE"), name))
+    wanted.sort()
+    cands = []
+    for _, code, _name in wanted:
+        try:
+            rows = evds_get_json(api_key, f"serieList/type=json&code={code}")
+        except Exception:  # noqa: BLE001
+            continue
+        for sr in rows:
+            cands.append(
+                {
+                    "Veri grubu": code,
+                    "Seri kodu": _ci(sr, "SERIE_CODE"),
+                    "Seri adı": _ci(sr, "SERIE_NAME"),
+                    "Frekans": _ci(sr, "FREQUENCY_STR"),
+                    "Bitiş": _ci(sr, "END_DATE"),
+                }
+            )
+        if len(cands) > 800:
+            break
     return cands
 
 
@@ -442,6 +463,14 @@ with st.expander("🩺 EVDS bağlantı tanılama"):
                     st.success(f"{nm} [{sr}]: {len(d)} satır, son: {d.iloc[-1].to_dict() if len(d) else '-'}")
                 except Exception as e:  # noqa: BLE001
                     st.error(f"{nm} [{sr}]: {e}")
+    if st.button("Yİ-ÜFE kodunun EVDS kaydını sorgula"):
+        if not api_key:
+            st.warning("API anahtarı yok.")
+        else:
+            try:
+                st.json(evds_get_json(api_key, f"serieList/type=json&code={series_yiufe}"))
+            except Exception as e:  # noqa: BLE001
+                st.error(f"serieList sorgusu başarısız: {e}")
     if st.button("Yİ-ÜFE serilerini EVDS'te ara"):
         if not api_key:
             st.warning("API anahtarı yok.")
