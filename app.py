@@ -104,7 +104,7 @@ def evds_request(api_key, series, start, end, frequency=None):
         snippet = res.text[:150].replace("\n", " ")
         raise RuntimeError(
             f"EVDS beklenmeyen yanıt verdi [seri: {series}] (HTTP {res.status_code}, "
-            f"{ctype or 'içerik türü yok'}): {snippet}"
+            f"{ctype or 'içerik türü yok'}): {snippet} | istek: {url}"
         )
     data = res.json()
     items = data.get("items", []) if isinstance(data, dict) else data
@@ -128,18 +128,21 @@ def _monthly_dict(df, series):
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_monthly_index(api_key, series, start_year):
     """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü.
-    Yalnızca gereken dönem istenir (alım tarihinden 1 yıl öncesinden itibaren).
-    Bazı EVDS serileri geniş/eski tarih aralığına HTTP 400 döndürebildiği için
-    hata olursa bir yıl sonraki başlangıçla bir kez daha denenir."""
-    starts = [start_year, start_year + 1]  # ikincisi de alım yılını kapsar
-    last_err = None
-    for sy in starts:
-        try:
-            df = evds_request(api_key, series, date(sy, 1, 1), today_tr(), frequency=5)
-            return _monthly_dict(df, series)
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-    raise last_err
+    Önce aylık frekans parametresiyle, olmazsa parametresiz (serinin kendi
+    frekansıyla) denenir; ayrıca başlangıç bir yıl ileri alınarak yeniden
+    denenir. Hepsi başarısız olursa tüm denemelerin hata özeti fırlatılır."""
+    errors = []
+    for sy in (start_year, start_year + 1):  # ikincisi de alım yılını kapsar
+        for freq in (5, None):
+            try:
+                df = evds_request(api_key, series, date(sy, 1, 1), today_tr(), frequency=freq)
+                out = _monthly_dict(df, series)
+                if out:
+                    return out
+                errors.append(f"başlangıç {sy}, frekans {freq}: boş veri")
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"başlangıç {sy}, frekans {freq}: {e}")
+    raise RuntimeError(" || ".join(errors))
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -349,6 +352,19 @@ if initial_vat == "KDV dahil" or offer_vat == "KDV dahil":
         f"KDV esası: karşılaştırma KDV hariç yapıldı (oran %{vat_rate:g}). "
         f"Geçmiş fiyat: {initial_net:,.2f} ₺, teklif: {offer_net:,.2f} ₺ (KDV hariç)."
     )
+
+with st.expander("🩺 EVDS bağlantı tanılama"):
+    st.caption("Veri alınamıyorsa her seri için ham EVDS yanıtını gösterir (API anahtarı gösterilmez).")
+    if st.button("Serileri test et"):
+        if not api_key:
+            st.warning("API anahtarı yok.")
+        else:
+            for nm, sr in (("TÜFE", series_tufe), ("Yİ-ÜFE", series_yiufe), ("USD", series_usd), ("EUR", series_eur)):
+                try:
+                    d = evds_request(api_key, sr, today_tr() - timedelta(days=120), today_tr())
+                    st.success(f"{nm} [{sr}]: {len(d)} satır, son: {d.iloc[-1].to_dict() if len(d) else '-'}")
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"{nm} [{sr}]: {e}")
 
 # -------------------------------------------------
 # VERİ ÇEKME (EVDS)
