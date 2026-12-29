@@ -128,15 +128,23 @@ def _tr_lower(t):
     return str(t).translate({ord("İ"): "i", ord("I"): "ı"}).lower()
 
 
+# TÜİK'in yayımladığı, değişmeyen Yİ-ÜFE (2003=100) değerleri. Yedek seri aramasında
+# bir serinin gerçekten genel Yİ-ÜFE olduğunu doğrulamak için kullanılır.
+YIUFE_ANCHORS = {"2024-03": 3252.79, "2025-12": 4783.04}
+
+
+def _anchors_ok(mp):
+    return all(k in mp and abs(mp[k] / v - 1) < 0.001 for k, v in YIUFE_ANCHORS.items())
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def discover_yiufe_candidates(api_key):
-    """EVDS meta verisinden 'Yurt İçi Üretici Fiyat Endeksi' veri gruplarını ve
-    serilerini bulur. Yapılandırılmış Yİ-ÜFE kodu çalışmazsa yedek olarak kullanılır."""
+    """EVDS meta verisinden 'Yurt İçi Üretici Fiyat Endeksi' veri gruplarındaki serileri listeler."""
     groups = evds_get_json(api_key, "datagroups/mode=0&type=json")
     cands = []
     for g in groups:
         name = _tr_lower(g.get("DATAGROUP_NAME", ""))
-        if "üretici fiyat" in name and "dışı" not in name:
+        if "yurt içi üretici fiyat" in name:
             code = g.get("DATAGROUP_CODE")
             for sr in evds_get_json(api_key, f"serieList/type=json&code={code}"):
                 cands.append(
@@ -151,15 +159,33 @@ def discover_yiufe_candidates(api_key):
     return cands
 
 
-def pick_yiufe_candidate(cands):
-    """Genel (toplam) Yİ-ÜFE serisini seçer; emin değilse None."""
-    general = [
-        c
-        for c in cands
-        if "genel" in _tr_lower(c.get("Seri adı", ""))
-        and "aylık" in _tr_lower(c.get("Frekans", "aylık"))
-    ]
-    return general[0] if len(general) >= 1 else None
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def find_yiufe_series(api_key):
+    """Aday serilerden, TÜİK'in bilinen resmî değerleriyle (YIUFE_ANCHORS) birebir
+    örtüşeni bulur. Ad benzerliğine güvenilmez; yalnızca değer doğrulaması geçerlidir.
+    (kod, ad) döndürür, bulunamazsa istisna fırlatır."""
+    cands = discover_yiufe_candidates(api_key)
+    names = {c["Seri kodu"]: c.get("Seri adı", "") for c in cands if c.get("Seri kodu")}
+    codes = list(names)
+    start = date(2024, 1, 1)
+    for i in range(0, len(codes), 20):
+        batch = codes[i : i + 20]
+        try:
+            df = evds_request(api_key, "-".join(batch), start, today_tr(), frequency=5)
+            frames = [(c, df) for c in batch]
+        except Exception:  # noqa: BLE001
+            frames = []
+            for c in batch:
+                try:
+                    frames.append((c, evds_request(api_key, c, start, today_tr(), frequency=5)))
+                except Exception:  # noqa: BLE001
+                    pass
+        for c, d in frames:
+            if _anchors_ok(_monthly_dict(d, c)):
+                return c, names[c]
+    raise RuntimeError(
+        f"EVDS'te resmî değerlerle örtüşen genel Yİ-ÜFE serisi bulunamadı ({len(codes)} aday tarandı)"
+    )
 
 
 def _monthly_dict(df, series):
@@ -445,16 +471,15 @@ if api_key:
         try:
             yiufe_map = fetch_monthly_index(api_key, series_yiufe, idx_start_year)
         except Exception as e:  # noqa: BLE001
-            # Yapılandırılmış kod çalışmıyor: EVDS meta verisinden güncel kodu bul.
+            # Yapılandırılmış kod çalışmıyor: EVDS'te resmî değerlerle örtüşen seriyi ara.
             try:
-                pick = pick_yiufe_candidate(discover_yiufe_candidates(api_key))
-                if not pick:
-                    raise RuntimeError("EVDS'te genel Yİ-ÜFE serisi bulunamadı")
-                yiufe_map = fetch_monthly_index(api_key, pick["Seri kodu"], idx_start_year)
+                code_found, name_found = find_yiufe_series(api_key)
+                yiufe_map = fetch_monthly_index(api_key, code_found, idx_start_year)
                 st.info(
-                    f"ℹ️ Yİ-ÜFE için tanımlı kod ({series_yiufe}) çalışmadı; EVDS'te "
-                    f"bulunan seri kullanıldı: {pick['Seri kodu']} ({pick['Seri adı']}). "
-                    "Kalıcı çözüm için bu kodu EVDS_SERIES_YIUFE olarak tanımlayın."
+                    f"ℹ️ Yİ-ÜFE için tanımlı kod ({series_yiufe}) çalışmadı; EVDS'te TÜİK'in "
+                    f"resmî değerleriyle (Mart 2024 ve Aralık 2025) birebir örtüşen seri bulundu: "
+                    f"{code_found} ({name_found}). Kalıcı çözüm için bu kodu "
+                    "EVDS_SERIES_YIUFE olarak tanımlayın."
                 )
             except Exception as e2:  # noqa: BLE001
                 errors.append(f"Yİ-ÜFE verisi alınamadı: {e} || yedek arama: {e2}")
