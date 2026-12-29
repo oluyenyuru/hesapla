@@ -111,6 +111,57 @@ def evds_request(api_key, series, start, end, frequency=None):
     return pd.DataFrame(items)
 
 
+def evds_get_json(api_key, path):
+    """EVDS'in meta veri uçları (datagroups, serieList) için ham JSON döndürür."""
+    session = requests.Session()
+    session.mount("https://", LegacySSLAdapter())
+    url = EVDS_BASE + path
+    res = session.get(url, headers={"key": api_key, "Accept": "application/json"}, timeout=20)
+    ctype = res.headers.get("Content-Type", "")
+    if res.status_code != 200 or "json" not in ctype.lower():
+        raise RuntimeError(f"HTTP {res.status_code}: {res.text[:150]} | istek: {url}")
+    data = res.json()
+    return data.get("items", data) if isinstance(data, dict) else data
+
+
+def _tr_lower(t):
+    return str(t).translate({ord("İ"): "i", ord("I"): "ı"}).lower()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def discover_yiufe_candidates(api_key):
+    """EVDS meta verisinden 'Yurt İçi Üretici Fiyat Endeksi' veri gruplarını ve
+    serilerini bulur. Yapılandırılmış Yİ-ÜFE kodu çalışmazsa yedek olarak kullanılır."""
+    groups = evds_get_json(api_key, "datagroups/mode=0&type=json")
+    cands = []
+    for g in groups:
+        name = _tr_lower(g.get("DATAGROUP_NAME", ""))
+        if "üretici fiyat" in name and "dışı" not in name:
+            code = g.get("DATAGROUP_CODE")
+            for sr in evds_get_json(api_key, f"serieList/type=json&code={code}"):
+                cands.append(
+                    {
+                        "Veri grubu": code,
+                        "Seri kodu": sr.get("SERIE_CODE"),
+                        "Seri adı": sr.get("SERIE_NAME"),
+                        "Frekans": sr.get("FREQUENCY_STR"),
+                        "Bitiş": sr.get("END_DATE"),
+                    }
+                )
+    return cands
+
+
+def pick_yiufe_candidate(cands):
+    """Genel (toplam) Yİ-ÜFE serisini seçer; emin değilse None."""
+    general = [
+        c
+        for c in cands
+        if "genel" in _tr_lower(c.get("Seri adı", ""))
+        and "aylık" in _tr_lower(c.get("Frekans", "aylık"))
+    ]
+    return general[0] if len(general) >= 1 else None
+
+
 def _monthly_dict(df, series):
     col = series.replace(".", "_")
     out = {}
@@ -365,6 +416,18 @@ with st.expander("🩺 EVDS bağlantı tanılama"):
                     st.success(f"{nm} [{sr}]: {len(d)} satır, son: {d.iloc[-1].to_dict() if len(d) else '-'}")
                 except Exception as e:  # noqa: BLE001
                     st.error(f"{nm} [{sr}]: {e}")
+    if st.button("Yİ-ÜFE serilerini EVDS'te ara"):
+        if not api_key:
+            st.warning("API anahtarı yok.")
+        else:
+            try:
+                cands = discover_yiufe_candidates(api_key)
+                if cands:
+                    st.dataframe(pd.DataFrame(cands), hide_index=True)
+                else:
+                    st.warning("EVDS veri gruplarında 'Üretici Fiyat' adlı grup bulunamadı.")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Arama başarısız: {e}")
 
 # -------------------------------------------------
 # VERİ ÇEKME (EVDS)
@@ -382,7 +445,19 @@ if api_key:
         try:
             yiufe_map = fetch_monthly_index(api_key, series_yiufe, idx_start_year)
         except Exception as e:  # noqa: BLE001
-            errors.append(f"Yİ-ÜFE verisi alınamadı: {e}")
+            # Yapılandırılmış kod çalışmıyor: EVDS meta verisinden güncel kodu bul.
+            try:
+                pick = pick_yiufe_candidate(discover_yiufe_candidates(api_key))
+                if not pick:
+                    raise RuntimeError("EVDS'te genel Yİ-ÜFE serisi bulunamadı")
+                yiufe_map = fetch_monthly_index(api_key, pick["Seri kodu"], idx_start_year)
+                st.info(
+                    f"ℹ️ Yİ-ÜFE için tanımlı kod ({series_yiufe}) çalışmadı; EVDS'te "
+                    f"bulunan seri kullanıldı: {pick['Seri kodu']} ({pick['Seri adı']}). "
+                    "Kalıcı çözüm için bu kodu EVDS_SERIES_YIUFE olarak tanımlayın."
+                )
+            except Exception as e2:  # noqa: BLE001
+                errors.append(f"Yİ-ÜFE verisi alınamadı: {e} || yedek arama: {e2}")
         try:
             fx_old = fetch_fx(api_key, initial_date, series_usd, series_eur)
             fx_new = fetch_fx(api_key, tender_date, series_usd, series_eur)
