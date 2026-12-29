@@ -53,7 +53,7 @@ EVDS_BASE = "https://evds3.tcmb.gov.tr/igmevdsms-dis/"
 # Yine de araç, seri güncel değilse eski veriyle hesap yapmaz, durur.
 DEFAULT_SERIES = {
     "TUFE": "TP.TUKFIY2025.GENEL",
-    "YIUFE": "TP.TUFE1YI.T1",
+    "YIUFE": "TP.YURTICIUFE.BE36",  # eski kod TP.TUFE1YI.T1 EVDS'te artık 400 veriyor
     "USD": "TP.DK.USD.S.YTL",  # TCMB döviz SATIŞ
     "EUR": "TP.DK.EUR.S.YTL",  # TCMB döviz SATIŞ
 }
