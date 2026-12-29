@@ -103,7 +103,7 @@ def evds_request(api_key, series, start, end, frequency=None):
     if res.status_code != 200 or "json" not in ctype.lower():
         snippet = res.text[:150].replace("\n", " ")
         raise RuntimeError(
-            f"EVDS beklenmeyen yanıt verdi (HTTP {res.status_code}, "
+            f"EVDS beklenmeyen yanıt verdi [seri: {series}] (HTTP {res.status_code}, "
             f"{ctype or 'içerik türü yok'}): {snippet}"
         )
     data = res.json()
@@ -126,10 +126,20 @@ def _monthly_dict(df, series):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_monthly_index(api_key, series):
-    """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü."""
-    df = evds_request(api_key, series, date(2003, 1, 1), today_tr(), frequency=5)
-    return _monthly_dict(df, series)
+def fetch_monthly_index(api_key, series, start_year):
+    """{'2026-03': 1234.5, ...} biçiminde aylık endeks sözlüğü.
+    Yalnızca gereken dönem istenir (alım tarihinden 1 yıl öncesinden itibaren).
+    Bazı EVDS serileri geniş/eski tarih aralığına HTTP 400 döndürebildiği için
+    hata olursa bir yıl sonraki başlangıçla bir kez daha denenir."""
+    starts = [start_year, start_year + 1]  # ikincisi de alım yılını kapsar
+    last_err = None
+    for sy in starts:
+        try:
+            df = evds_request(api_key, series, date(sy, 1, 1), today_tr(), frequency=5)
+            return _monthly_dict(df, series)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise last_err
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -344,16 +354,17 @@ if initial_vat == "KDV dahil" or offer_vat == "KDV dahil":
 # VERİ ÇEKME (EVDS)
 # -------------------------------------------------
 tufe_map, yiufe_map, fx_old, fx_new = {}, {}, None, None
+idx_start_year = max(initial_date.year - 1, 2003)
 errors = []
 
 if api_key:
     with st.spinner("EVDS verileri çekiliyor..."):
         try:
-            tufe_map = fetch_monthly_index(api_key, series_tufe)
+            tufe_map = fetch_monthly_index(api_key, series_tufe, idx_start_year)
         except Exception as e:  # noqa: BLE001
             errors.append(f"TÜFE verisi alınamadı: {e}")
         try:
-            yiufe_map = fetch_monthly_index(api_key, series_yiufe)
+            yiufe_map = fetch_monthly_index(api_key, series_yiufe, idx_start_year)
         except Exception as e:  # noqa: BLE001
             errors.append(f"Yİ-ÜFE verisi alınamadı: {e}")
         try:
